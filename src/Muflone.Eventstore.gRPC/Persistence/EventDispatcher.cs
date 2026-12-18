@@ -4,26 +4,41 @@ using Microsoft.Extensions.Logging;
 using Muflone.Messages.Events;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace Muflone.Eventstore.gRPC.Persistence
 {
 	public class EventDispatcher : IHostedService
 	{
+		internal static readonly TimeSpan MinRetryDelay = TimeSpan.FromSeconds(1);
+		internal static readonly TimeSpan MaxRetryDelay = TimeSpan.FromSeconds(30);
+
 		private readonly IEventBus eventBus;
-		private readonly EventStoreClient eventStoreClient;
+		private readonly Func<FromAll, CancellationToken, IAsyncEnumerable<StreamMessage>> subscribe;
+		private readonly Func<TimeSpan, CancellationToken, Task> delay;
 		private readonly IEventStorePositionRepository eventStorePositionRepository;
 		private readonly ILogger log;
+		private readonly CancellationTokenSource stopping = new();
 		private Position lastProcessed;
-		private volatile bool stop;
 
 		public EventDispatcher(ILoggerFactory loggerFactory, EventStoreClient store, IEventBus eventBus, IEventStorePositionRepository eventStorePositionRepository)
+			: this(loggerFactory, SubscriptionTo(store ?? throw new ArgumentNullException(nameof(store))), Task.Delay, eventBus, eventStorePositionRepository)
+		{
+		}
+
+		internal EventDispatcher(ILoggerFactory loggerFactory, Func<FromAll, CancellationToken, IAsyncEnumerable<StreamMessage>> subscribe,
+			Func<TimeSpan, CancellationToken, Task> delay, IEventBus eventBus, IEventStorePositionRepository eventStorePositionRepository)
 		{
 			log = loggerFactory?.CreateLogger(GetType()) ?? throw new ArgumentNullException(nameof(loggerFactory));
-			eventStoreClient = store ?? throw new ArgumentNullException(nameof(store));
+			this.subscribe = subscribe;
+			this.delay = delay;
 			this.eventBus = eventBus ?? throw new ArgumentNullException(nameof(eventBus));
 			this.eventStorePositionRepository = eventStorePositionRepository;
 		}
+
+		/// <summary>The subscription loop started by StartAsync: it ends only when the dispatcher is stopped or canceled.</summary>
+		internal Task Running { get; private set; } = Task.CompletedTask;
 
 		public async Task StartAsync(CancellationToken cancellationToken)
 		{
@@ -34,10 +49,8 @@ namespace Muflone.Eventstore.gRPC.Persistence
 			var position = await eventStorePositionRepository.GetLastPosition();
 			lastProcessed = (position != null) ? new Position(position.CommitPosition, position.PreparePosition) : Position.Start;
 
-			//No await or it will never give back control and the app won't start
-#pragma warning disable CS4014 // Because this call is not awaited, execution of the current method continues before the call is completed
-			SubscribeToAllAsync(lastProcessed, cancellationToken);
-#pragma warning restore CS4014 // Because this call is not awaited, execution of the current method continues before the call is completed
+			//Not awaited or it will never give back control and the app won't start
+			Running = SubscribeToAllAsync(CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopping.Token).Token);
 		}
 
 		public Task StopAsync(CancellationToken cancellationToken)
@@ -45,42 +58,68 @@ namespace Muflone.Eventstore.gRPC.Persistence
 			if (cancellationToken.IsCancellationRequested)
 				return Task.FromCanceled(cancellationToken);
 
-			stop = true;
+			stopping.Cancel();
 
 			log.LogInformation("EventDispatcher stopped");
 
 			return Task.CompletedTask;
 		}
 
-		private async Task SubscribeToAllAsync(Position from, CancellationToken cancellationToken)
+		private static Func<FromAll, CancellationToken, IAsyncEnumerable<StreamMessage>> SubscriptionTo(EventStoreClient store) =>
+			(from, cancellationToken) => MessagesOf(store, from, cancellationToken);
+
+		private static async IAsyncEnumerable<StreamMessage> MessagesOf(EventStoreClient store, FromAll from, [EnumeratorCancellation] CancellationToken cancellationToken)
 		{
-		Subscription:
-			try
+			await using var subscription = store.SubscribeToAll(from, cancellationToken: cancellationToken);
+			await foreach (var message in subscription.Messages.WithCancellation(cancellationToken))
+				yield return message;
+		}
+
+		private async Task SubscribeToAllAsync(CancellationToken cancellationToken)
+		{
+			var retryDelay = MinRetryDelay;
+			while (true)
 			{
-				await using var subscription = eventStoreClient.SubscribeToAll(FromAll.After(from), cancellationToken: cancellationToken);
-				await foreach (var message in subscription.Messages)
+				try
 				{
-					if (stop)
-						break;
-					if (message is StreamMessage.Event(var evnt))
+					// From the last event handled, not from where the process started: after a drop EventStoreDB
+					// would otherwise send again all of $all read since startup, only for PublishEvent to discard it.
+					await foreach (var message in subscribe(FromAll.After(lastProcessed), cancellationToken))
 					{
-						log.LogDebug($"Received event {evnt.OriginalEventNumber}@{evnt.OriginalStreamId}");
-						await PublishEvent(evnt);
+						retryDelay = MinRetryDelay;
+						if (message is StreamMessage.Event(var evnt))
+						{
+							log.LogDebug($"Received event {evnt.OriginalEventNumber}@{evnt.OriginalStreamId}");
+							await PublishEvent(evnt);
+						}
 					}
+					return;
 				}
-			}
-			catch (OperationCanceledException ex)
-			{
-				log.LogInformation(ex, "Subscription was canceled");
-			}
-			catch (ObjectDisposedException ex)
-			{
-				log.LogInformation(ex, "Subscription was canceled by the user");
-			}
-			catch (Exception ex)
-			{
-				log.LogError($"Subscription was dropped: {ex.Message}", ex);
-				goto Subscription;
+				catch (OperationCanceledException ex)
+				{
+					log.LogInformation(ex, "Subscription was canceled");
+					return;
+				}
+				catch (ObjectDisposedException ex)
+				{
+					log.LogInformation(ex, "Subscription was canceled by the user");
+					return;
+				}
+				catch (Exception ex)
+				{
+					log.LogError(ex, "Subscription was dropped, retrying in {RetryDelay}: {Message}", retryDelay, ex.Message);
+				}
+
+				try
+				{
+					await delay(retryDelay, cancellationToken);
+				}
+				catch (OperationCanceledException)
+				{
+					log.LogInformation("Subscription was canceled while waiting to retry");
+					return;
+				}
+				retryDelay = retryDelay * 2 < MaxRetryDelay ? retryDelay * 2 : MaxRetryDelay;
 			}
 		}
 
